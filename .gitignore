@@ -1,0 +1,4 @@
+# Ejecutable compilado (se publica en Releases vía CI)
+/Loadgauge.exe
+*.pdb
+*.log
