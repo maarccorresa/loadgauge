@@ -25,6 +25,10 @@ namespace Loadgauge
         readonly CheckBox chkRedirect = new CheckBox();
         readonly CheckBox chkDecompress = new CheckBox();
         readonly CheckBox chkCert = new CheckBox();
+        readonly CheckBox chkStaged = new CheckBox();
+        readonly TextBox txtStages = new TextBox();
+        readonly NumericUpDown numStageSec = Num(1, 3600, 15);
+        readonly NumericUpDown numBreakErr = Num(0, 100, 2);
         readonly TextBox txtHeaders = new TextBox();
         readonly TextBox txtBody = new TextBox();
         readonly TextBox txtContentType = new TextBox();
@@ -47,10 +51,12 @@ namespace Loadgauge
         readonly StatCard cardErr   = new StatCard("Errores");
 
         LoadTester tester;
+        StagedTester staged;
         CancellationTokenSource cts;
         Stopwatch clock;
         long lastTotal;
         double lastElapsed;
+        double stageStartElapsed;
         const float scale = 1f;   // unidades de diseño; el escalado DPI real lo aplica AutoScaleMode.Dpi
         readonly List<Snapshot> history = new List<Snapshot>();
         readonly List<double> secondsAxis = new List<double>();
@@ -151,6 +157,14 @@ namespace Loadgauge
                 txtHeaders.Text = string.Join(Environment.NewLine, preset.Headers.Select(h => h.Key + ": " + h.Value));
             if (preset.Proxies.Count > 0)
                 txtProxies.Text = string.Join(Environment.NewLine, preset.Proxies);
+            chkStaged.Checked = preset.Staged;
+            if (preset.Staged)
+            {
+                if (preset.Stages.Count > 0) txtStages.Text = string.Join(", ", preset.Stages);
+                numStageSec.Value = Clamp(preset.StageSec, numStageSec);
+                numBreakErr.Value = (decimal)Math.Max(0, Math.Min(100, preset.BreakErrorPct));
+            }
+            ApplyStagedMode();
             if (autoStart) BeginInvoke((MethodInvoker)delegate { OnStartStop(this, EventArgs.Empty); });
         }
 
@@ -274,6 +288,24 @@ namespace Loadgauge
             row2.Controls.Add(btnStart);
             row2.Controls.Add(btnExport);
 
+            // Fila de escalones de carga
+            var rowStaged = Flow();
+            StyleCheck(chkStaged, "Escalones de carga (sube usuarios por niveles y busca el punto de rotura)", false);
+            chkStaged.Margin = new Padding(0, 6, 18, 2);
+            chkStaged.CheckedChanged += delegate { ApplyStagedMode(); };
+            txtStages.Width = (int)(220 * scale);
+            txtStages.Text = "10, 25, 50, 100, 200";
+            UiKit.StyleInput(txtStages);
+            foreach (var n in new[] { numStageSec, numBreakErr }) UiKit.StyleInput(n);
+            var stageFields = Flow();
+            AddField(stageFields, "Niveles de usuarios (ej. 10,25,50 o 10-200/5)", txtStages);
+            AddField(stageFields, "Seg. por nivel", numStageSec);
+            AddField(stageFields, "Parar si errores superan (%)", numBreakErr);
+            var stagedStack = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Theme.Surface, Margin = new Padding(0) };
+            stagedStack.Controls.Add(chkStaged);
+            stagedStack.Controls.Add(stageFields);
+            rowStaged.Controls.Add(stagedStack);
+
             var adv = Flow();
             txtHeaders.Width = (int)(320 * scale);
             txtHeaders.Multiline = true;
@@ -301,9 +333,24 @@ namespace Loadgauge
 
             stack.Controls.Add(row1);
             stack.Controls.Add(row2);
+            stack.Controls.Add(rowStaged);
             stack.Controls.Add(adv);
             card.Controls.Add(stack);
+            ApplyStagedMode();
             return card;
+        }
+
+        // Activa/desactiva los campos según el modo (escalones vs. prueba simple).
+        void ApplyStagedMode()
+        {
+            bool st = chkStaged.Checked;
+            txtStages.Enabled = st;
+            numStageSec.Enabled = st;
+            numBreakErr.Enabled = st;
+            // En escalones, el nº de usuarios y la duración los marcan los niveles.
+            numUsers.Enabled = !st;
+            numDuration.Enabled = !st;
+            numRamp.Enabled = !st;
         }
 
         Control BuildKpiStrip()
@@ -465,6 +512,13 @@ namespace Loadgauge
             }
             foreach (var raw in txtProxies.Lines)
                 if (!string.IsNullOrWhiteSpace(raw)) c.Proxies.Add(raw.Trim());
+            c.Staged = chkStaged.Checked;
+            if (c.Staged)
+            {
+                c.Stages = Config.ParseStages(txtStages.Text);
+                c.StageSec = (int)numStageSec.Value;
+                c.BreakErrorPct = (double)numBreakErr.Value;
+            }
             return c;
         }
 
@@ -479,28 +533,39 @@ namespace Loadgauge
             var host = new Uri(cfg.Url.Trim()).Host;
             if (!IsLocal(host))
             {
+                string cuantos = cfg.Staged ? "hasta " + cfg.Stages.Max() + " usuarios (por niveles)" : cfg.Users + " usuarios";
                 var r = MessageBox.Show(this,
-                    "Vas a lanzar " + cfg.Users + " usuarios contra:\n\n" + host +
+                    "Vas a lanzar " + cuantos + " contra:\n\n" + host +
                     "\n\nConfirma que este servidor es TUYO o que tienes permiso por escrito del dueño para probarlo.\n" +
                     "Hacer esto contra un sitio ajeno sin permiso es un delito.\n\n¿Continuar?",
                     "Confirmar objetivo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                 if (r != DialogResult.Yes) return;
             }
 
-            tester = new LoadTester(cfg);
+            tester = null;
+            staged = null;
             cts = new CancellationTokenSource();
             history.Clear();
             secondsAxis.Clear();
             chart.Clear();
             lastTotal = 0;
             lastElapsed = 0;
+            stageStartElapsed = 0;
             clock = Stopwatch.StartNew();
             SetRunning(true);
+            uiTimer.Start();
+
+            if (cfg.Staged) await RunStaged(cfg);
+            else await RunSingle(cfg);
+        }
+
+        async Task RunSingle(Config cfg)
+        {
+            tester = new LoadTester(cfg);
+            staged = null;
             Log("──── Prueba iniciada: " + cfg.Method + " " + cfg.Url + " · " + cfg.Users + " usuarios · " +
                 (cfg.DurationSec > 0 ? cfg.DurationSec + " s" : "sin límite") + " · rampa " + cfg.RampSec + " s" +
                 (cfg.Proxies.Count > 0 ? " · " + cfg.Proxies.Count + " proxies (round-robin)" : "") + " ────");
-            uiTimer.Start();
-
             try
             {
                 await tester.RunAsync(cts.Token);
@@ -527,6 +592,57 @@ namespace Loadgauge
             }
         }
 
+        async Task RunStaged(Config cfg)
+        {
+            staged = new StagedTester(cfg);
+            Log("──── Escalones iniciados: " + cfg.Method + " " + cfg.Url + " · niveles " + string.Join(", ", cfg.Stages) +
+                " usuarios · " + cfg.StageSec + " s/nivel · rotura > " + cfg.BreakErrorPct.ToString("0.#") + " % errores ────");
+            Log(string.Format("{0,-9}{1,9}{2,8}{3,8}{4,8}{5,8}", "Usuarios", "RPS", "p50", "p90", "p99", "Err%"));
+
+            staged.StageStarted = (idx, users) =>
+            {
+                tester = staged.Current;       // la vista en vivo mira el nivel actual
+                lastTotal = 0;
+                stageStartElapsed = clock.Elapsed.TotalSeconds;
+                chart.AddMarker();             // línea divisoria entre niveles
+                stState.Text = "Nivel " + (idx + 1) + "/" + cfg.Stages.Count + ": " + users + " usuarios…";
+            };
+            staged.StageCompleted = r =>
+            {
+                Log(string.Format("{0,-9}{1,9:N0}{2,7:0}ms{3,7:0}ms{4,7:0}ms{5,7:0.0}%{6}",
+                    r.Users, r.Rps, r.P50, r.P90, r.P99, r.ErrorPct, r.Broken ? "   ← ROTURA (" + r.BreakReason + ")" : ""));
+            };
+
+            try
+            {
+                await staged.RunAsync(cts.Token);
+            }
+            catch (Exception ex)
+            {
+                Log("Error: " + ex.Message);
+            }
+            finally
+            {
+                uiTimer.Stop();
+                clock.Stop();
+                if (tester != null) Refresh(tester.Metrics.Get(), 0, true);
+                SetRunning(false);
+                cts.Dispose();
+                cts = null;
+
+                var bp = staged.BreakPoint;
+                var best = staged.BestThroughput;
+                if (bp != null) Log("──── Punto de rotura: desde " + bp.Users + " usuarios (" + bp.BreakReason + ") ────");
+                else Log("──── Sin rotura en los niveles probados ────");
+                if (best != null)
+                    Log("Mejor caudal útil: " + best.Rps.ToString("N0") + " RPS con " + best.Users + " usuarios (p90 " +
+                        best.P90.ToString("0") + " ms, " + best.ErrorPct.ToString("0.0") + " % errores).");
+                stState.Text = bp != null
+                    ? "Rotura desde " + bp.Users + " usuarios. Mejor caudal: " + (best != null ? best.Rps.ToString("N0") + " RPS" : "—") + "."
+                    : "Sin rotura. Mejor caudal: " + (best != null ? best.Rps.ToString("N0") + " RPS con " + best.Users + " usuarios." : "—");
+            }
+        }
+
         void SetRunning(bool running)
         {
             btnStart.Enabled = true;
@@ -534,9 +650,11 @@ namespace Loadgauge
             btnStart.Fill = running ? Theme.Red : Theme.Green;
             btnStart.Hover = running ? Theme.RedDark : Theme.GreenDark;
             btnStart.Invalidate();
-            foreach (Control c in new Control[] { txtUrl, cboMethod, numUsers, numDuration, numRamp, numTimeout,
-                chkRedirect, chkDecompress, chkCert, txtHeaders, txtBody, txtContentType, txtProxies })
+            foreach (Control c in new Control[] { txtUrl, cboMethod, numTimeout,
+                chkRedirect, chkDecompress, chkCert, txtHeaders, txtBody, txtContentType, txtProxies,
+                chkStaged, txtStages, numStageSec, numBreakErr, numUsers, numDuration, numRamp })
                 c.Enabled = !running;
+            if (!running) ApplyStagedMode();   // reponer el habilitado según el modo
         }
 
         void OnTick(object sender, EventArgs e)
@@ -557,7 +675,9 @@ namespace Loadgauge
         void Refresh(Snapshot s, double rps, bool final)
         {
             double elapsed = clock.Elapsed.TotalSeconds;
-            double avgRps = s.Total / Math.Max(elapsed, 0.001);
+            // En escalones, la media de RPS es la del nivel actual, no la del total acumulado.
+            double avgElapsed = staged != null ? Math.Max(0.001, elapsed - stageStartElapsed) : elapsed;
+            double avgRps = s.Total / Math.Max(avgElapsed, 0.001);
 
             // Tarjetas de indicadores
             cardTotal.Set(s.Total.ToString("N0"));
@@ -614,20 +734,25 @@ namespace Loadgauge
 
         void Export()
         {
-            if (history.Count == 0 && (tester == null))
+            bool stagedDone = staged != null && staged.Results.Count > 0;
+            if (history.Count == 0 && tester == null && !stagedDone)
             {
                 MessageBox.Show(this, "Ejecuta una prueba primero.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             using (var dlg = new SaveFileDialog())
             {
-                dlg.Filter = "Informe de texto (*.txt)|*.txt|CSV por segundo (*.csv)|*.csv";
-                dlg.FileName = "carga-" + DateTime.Now.ToString("yyyyMMdd-HHmm");
+                dlg.Filter = stagedDone
+                    ? "Informe de texto (*.txt)|*.txt|CSV por nivel (*.csv)|*.csv"
+                    : "Informe de texto (*.txt)|*.txt|CSV por segundo (*.csv)|*.csv";
+                dlg.FileName = (stagedDone ? "escalones-" : "carga-") + DateTime.Now.ToString("yyyyMMdd-HHmm");
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
-                    if (dlg.FilterIndex == 2) File.WriteAllText(dlg.FileName, BuildCsv(), new UTF8Encoding(true));
-                    else File.WriteAllText(dlg.FileName, BuildReport(), new UTF8Encoding(true));
+                    string content = dlg.FilterIndex == 2
+                        ? (stagedDone ? BuildStagedCsv() : BuildCsv())
+                        : (stagedDone ? BuildStagedReport() : BuildReport());
+                    File.WriteAllText(dlg.FileName, content, new UTF8Encoding(true));
                     Log("Informe guardado en " + dlg.FileName);
                 }
                 catch (Exception ex)
@@ -635,6 +760,42 @@ namespace Loadgauge
                     MessageBox.Show(this, "No se pudo guardar:\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
+        }
+
+        string BuildStagedCsv()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("usuarios;segundos;peticiones;correctas;errores_http;errores_red;rps;p50_ms;p90_ms;p95_ms;p99_ms;error_pct;rotura");
+            foreach (var r in staged.Results)
+                sb.AppendLine(string.Join(";", new[] {
+                    r.Users.ToString(), r.Seconds.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.Total.ToString(), r.Ok.ToString(), r.HttpErrors.ToString(), r.TransportErrors.ToString(),
+                    r.Rps.ToString("0.0", CultureInfo.InvariantCulture), r.P50.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.P90.ToString("0.0", CultureInfo.InvariantCulture), r.P95.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.P99.ToString("0.0", CultureInfo.InvariantCulture), r.ErrorPct.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.Broken ? "1" : "0" }));
+            return sb.ToString();
+        }
+
+        string BuildStagedReport()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("=== Informe de prueba por escalones ===");
+            sb.AppendLine("Fecha:   " + DateTime.Now.ToString("dd/MM/yyyy HH:mm:ss"));
+            sb.AppendLine("URL:     " + cboMethod.SelectedItem + " " + txtUrl.Text);
+            sb.AppendLine("Niveles: " + txtStages.Text + " · " + numStageSec.Value + " s por nivel");
+            sb.AppendLine();
+            sb.AppendLine(string.Format("{0,-9}{1,9}{2,8}{3,8}{4,8}{5,8}  estado", "Usuarios", "RPS", "p50", "p90", "p99", "Err%"));
+            foreach (var r in staged.Results)
+                sb.AppendLine(string.Format("{0,-9}{1,9:N0}{2,7:0}ms{3,7:0}ms{4,7:0}ms{5,7:0.0}%  {6}",
+                    r.Users, r.Rps, r.P50, r.P90, r.P99, r.ErrorPct, r.Broken ? "ROTURA (" + r.BreakReason + ")" : "ok"));
+            sb.AppendLine();
+            var bp = staged.BreakPoint;
+            sb.AppendLine(bp != null ? "Punto de rotura: " + bp.Users + " usuarios (" + bp.BreakReason + ")."
+                                     : "Sin rotura en los niveles probados.");
+            var best = staged.BestThroughput;
+            if (best != null) sb.AppendLine("Mejor caudal: " + best.Rps.ToString("N0") + " RPS con " + best.Users + " usuarios.");
+            return sb.ToString();
         }
 
         string BuildCsv()

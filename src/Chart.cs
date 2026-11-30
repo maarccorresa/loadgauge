@@ -11,6 +11,7 @@ namespace Loadgauge
     {
         readonly List<double> rps = new List<double>();
         readonly List<double> p90 = new List<double>();
+        readonly List<int> markers = new List<int>();   // índices donde empieza un nivel (escalones)
         public int MaxPoints = 240;
 
         public LiveChart()
@@ -24,11 +25,14 @@ namespace Loadgauge
         {
             rps.Add(rpsValue);
             p90.Add(p90Ms);
-            while (rps.Count > MaxPoints) { rps.RemoveAt(0); p90.RemoveAt(0); }
+            while (rps.Count > MaxPoints) { rps.RemoveAt(0); p90.RemoveAt(0); for (int i = 0; i < markers.Count; i++) markers[i]--; }
             Invalidate();
         }
 
-        public void Clear() { rps.Clear(); p90.Clear(); Invalidate(); }
+        /// <summary>Marca el inicio de un nivel (escalón) en la posición actual.</summary>
+        public void AddMarker() { markers.Add(rps.Count); Invalidate(); }
+
+        public void Clear() { rps.Clear(); p90.Clear(); markers.Clear(); Invalidate(); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -73,6 +77,16 @@ namespace Loadgauge
             if (n < 1) return;
             float step = n > 1 ? (float)area.Width / (n - 1) : 0;
             float bw = Math.Max(2f, Math.Min(step * 0.62f, 16f));
+
+            // Líneas divisorias entre niveles (escalones de carga)
+            if (markers.Count > 0)
+                using (var mp = new Pen(Theme.Border) { DashStyle = DashStyle.Dash })
+                    foreach (var mi in markers)
+                    {
+                        if (mi <= 0 || mi >= n) continue;
+                        float x = area.Left + step * mi;
+                        g.DrawLine(mp, x, area.Top, x, area.Bottom);
+                    }
 
             // Barras de RPS con degradado vertical
             for (int i = 0; i < n; i++)

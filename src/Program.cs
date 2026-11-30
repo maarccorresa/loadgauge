@@ -51,6 +51,8 @@ namespace Loadgauge
             string err = cfg.Validate();
             if (err != null) { System.Console.Error.WriteLine(err); return 1; }
 
+            if (cfg.Staged) return ConsoleStaged(cfg, csv, report);
+
             var tester = new LoadTester(cfg);
             var cts = new CancellationTokenSource();
             System.Console.CancelKeyPress += (s, e) => { e.Cancel = true; cts.Cancel(); };
@@ -89,6 +91,83 @@ namespace Loadgauge
             if (report != null) File.WriteAllText(report, BuildReport(cfg, fin, clock.Elapsed.TotalSeconds), new UTF8Encoding(true));
             if (csv != null) File.WriteAllText(csv, BuildCsv(fin), new UTF8Encoding(true));
             return 0;
+        }
+
+        // -------------------------------------------------------------- modo escalones (consola)
+
+        static int ConsoleStaged(Config cfg, string csv, string report)
+        {
+            var staged = new StagedTester(cfg);
+            var cts = new CancellationTokenSource();
+            System.Console.CancelKeyPress += (s, e) => { e.Cancel = true; cts.Cancel(); };
+            System.Console.WriteLine("Prueba por escalones: " + cfg.Method + " " + cfg.Url);
+            System.Console.WriteLine("Niveles: " + string.Join(", ", cfg.Stages) + " usuarios · " + cfg.StageSec + " s por nivel");
+            System.Console.WriteLine("Rotura: errores > " + cfg.BreakErrorPct.ToString("0.#") + " %" +
+                (cfg.BreakP90Ms > 0 ? " o p90 > " + cfg.BreakP90Ms.ToString("0") + " ms" : "") +
+                (cfg.StopOnBreak ? " (para al romperse)" : "") + "\n");
+            System.Console.WriteLine("  Usuarios      RPS     p50     p90     p99    Err%   Estado");
+            System.Console.WriteLine("  --------  -------  ------  ------  ------  ------  ------");
+
+            staged.StageCompleted = r =>
+                System.Console.WriteLine("  {0,8}  {1,7:N0}  {2,5:0}ms  {3,5:0}ms  {4,5:0}ms  {5,5:0.0}%  {6}",
+                    r.Users, r.Rps, r.P50, r.P90, r.P99, r.ErrorPct, r.Broken ? "ROTURA (" + r.BreakReason + ")" : "ok");
+
+            staged.RunAsync(cts.Token).Wait();
+
+            System.Console.WriteLine();
+            var bp = staged.BreakPoint;
+            var best = staged.BestThroughput;
+            if (bp != null)
+                System.Console.WriteLine("Punto de rotura: a partir de " + bp.Users + " usuarios (" + bp.BreakReason + ").");
+            else
+                System.Console.WriteLine("No se alcanzó el punto de rotura con los niveles probados.");
+            if (best != null)
+                System.Console.WriteLine("Mejor caudal útil: " + best.Rps.ToString("N0") + " RPS con " + best.Users +
+                    " usuarios (p90 " + best.P90.ToString("0") + " ms, " + best.ErrorPct.ToString("0.0") + " % errores).");
+
+            if (report != null) File.WriteAllText(report, BuildStagedReport(cfg, staged), new UTF8Encoding(true));
+            if (csv != null) File.WriteAllText(csv, BuildStagedCsv(staged), new UTF8Encoding(true));
+            return bp != null ? 2 : 0;   // 2 = se encontró rotura (útil para scripts)
+        }
+
+        static string BuildStagedReport(Config cfg, StagedTester staged)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("=== Informe de prueba por escalones ===");
+            sb.AppendLine("Fecha:   " + DateTime.Now.ToString("dd/MM/yyyy HH:mm:ss"));
+            sb.AppendLine("URL:     " + cfg.Method + " " + cfg.Url);
+            sb.AppendLine("Niveles: " + string.Join(", ", cfg.Stages) + " usuarios · " + cfg.StageSec + " s por nivel");
+            sb.AppendLine();
+            sb.AppendLine("Usuarios;RPS;p50_ms;p90_ms;p99_ms;error_pct;estado");
+            foreach (var r in staged.Results)
+                sb.AppendLine(string.Join(";", new[] {
+                    r.Users.ToString(), r.Rps.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.P50.ToString("0.0", CultureInfo.InvariantCulture), r.P90.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.P99.ToString("0.0", CultureInfo.InvariantCulture), r.ErrorPct.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.Broken ? "rotura" : "ok" }));
+            sb.AppendLine();
+            var bp = staged.BreakPoint;
+            sb.AppendLine(bp != null
+                ? "Punto de rotura: " + bp.Users + " usuarios (" + bp.BreakReason + ")."
+                : "Sin rotura en los niveles probados.");
+            var best = staged.BestThroughput;
+            if (best != null) sb.AppendLine("Mejor caudal: " + best.Rps.ToString("N0") + " RPS con " + best.Users + " usuarios.");
+            return sb.ToString();
+        }
+
+        static string BuildStagedCsv(StagedTester staged)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("usuarios;segundos;peticiones;correctas;errores_http;errores_red;rps;p50_ms;p90_ms;p95_ms;p99_ms;error_pct;rotura");
+            foreach (var r in staged.Results)
+                sb.AppendLine(string.Join(";", new[] {
+                    r.Users.ToString(), r.Seconds.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.Total.ToString(), r.Ok.ToString(), r.HttpErrors.ToString(), r.TransportErrors.ToString(),
+                    r.Rps.ToString("0.0", CultureInfo.InvariantCulture), r.P50.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.P90.ToString("0.0", CultureInfo.InvariantCulture), r.P95.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.P99.ToString("0.0", CultureInfo.InvariantCulture), r.ErrorPct.ToString("0.0", CultureInfo.InvariantCulture),
+                    r.Broken ? "1" : "0" }));
+            return sb.ToString();
         }
 
         static string BuildReport(Config cfg, Snapshot s, double elapsed)
@@ -130,6 +209,10 @@ namespace Loadgauge
             System.Console.WriteLine("       [--metodo GET] [--timeout 20] [--cuerpo \"...\"] [--sin-cert] [--redireccion]");
             System.Console.WriteLine("       [--proxy http://host:puerto] [--csv salida.csv] [--informe salida.txt]");
             System.Console.WriteLine("  (--proxy se puede repetir; se reparten por turnos. Solo proxies tuyos o autorizados.)");
+            System.Console.WriteLine("\nEscalones de carga (sube usuarios por niveles y busca el punto de rotura):");
+            System.Console.WriteLine("  Loadgauge.exe --url https://tu-sitio/ --escalones \"10,25,50,100,200\" --escalon-seg 15");
+            System.Console.WriteLine("       [--rotura-errores 2] [--rotura-p90 800] [--sin-parar] [--csv niveles.csv]");
+            System.Console.WriteLine("  (--escalones admite listas \"10,25,50\" y rangos \"10-200/5\". Code de salida 2 = hubo rotura.)");
             System.Console.WriteLine("\nÚsalo solo contra servidores tuyos o con permiso por escrito del dueño.");
         }
     }

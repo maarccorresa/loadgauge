@@ -85,6 +85,41 @@ Loadgauge.exe --gui --url https://tu-sitio/ --usuarios 100 --duracion 60
 
 ---
 
+## Escalones de carga (buscar el punto de rotura)
+
+En vez de fijar un número de usuarios, Loadgauge puede **subir la carga por niveles** y encontrar solo dónde se rompe tu servidor. Cada nivel dura unos segundos; al terminar se mide su RPS, latencia y porcentaje de errores, y la prueba **para automáticamente** cuando se cruza el umbral de rotura (errores o latencia).
+
+En la **ventana**: marca **«Escalones de carga»**, escribe los niveles de usuarios (`10, 25, 50, 100, 200` o un rango como `10-200/5`), los segundos por nivel y el porcentaje de errores que marca la rotura. La gráfica muestra la escalera de RPS con una línea divisoria por nivel, y el registro resume cada nivel y el punto de rotura.
+
+En **terminal**:
+
+```
+Loadgauge.exe --url https://tu-sitio/ --escalones "10,25,50,100,200" --escalon-seg 15
+     [--rotura-errores 2] [--rotura-p90 800] [--sin-parar] [--csv niveles.csv] [--informe niveles.txt]
+```
+
+- `--escalones` admite listas (`10,25,50`) y rangos (`10-200/5` = 5 niveles repartidos de 10 a 200).
+- `--rotura-errores P` marca la rotura si los errores superan el **P %** del nivel; `--rotura-p90 MS` si la latencia p90 supera **MS** ms.
+- `--sin-parar` recorre todos los niveles aunque ya se haya roto.
+- **Código de salida 2** cuando se detecta rotura (útil en scripts/CI).
+
+Ejemplo de salida:
+
+```
+  Usuarios      RPS     p50     p90     p99    Err%   Estado
+  --------  -------  ------  ------  ------  ------  ------
+         5      302     16ms     17ms     32ms    0.0%  ok
+        40    2.508     16ms     18ms     19ms    0.0%  ok
+        80      508    160ms    176ms    177ms   57.8%  ROTURA (57.8 % de errores)
+
+Punto de rotura: a partir de 80 usuarios.
+Mejor caudal útil: 2.508 RPS con 40 usuarios (p90 18 ms, 0.0 % errores).
+```
+
+> Cada nivel abre conexiones nuevas, así que sus primeras peticiones pagan el saludo TCP/TLS: para medidas finas, usa niveles de al menos 10-15 s.
+
+---
+
 ## Consejos para que la medida sea fiable
 
 - Ejecuta el probador desde **otro equipo** de la red, no desde el propio servidor: si no, compiten por la CPU y los números engañan.
